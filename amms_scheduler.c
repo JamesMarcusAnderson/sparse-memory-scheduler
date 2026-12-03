@@ -3,6 +3,20 @@
 
 #include "amms_memsim.h"
 
+/* A zeroed stats block: what a run reports when the simulator
+ * cannot even start. */
+static AmmsRunStats zero_stats(void)
+{
+    AmmsRunStats s;
+    s.total_cycles = 0;
+    s.compute_cycles = 0;
+    s.stall_cycles = 0;
+    s.utilization = 0.0;
+    s.l1_hits = s.l2_hits = s.dram_reqs = 0;
+    s.pref_issued = s.pref_useful = s.pref_wasted = 0;
+    return s;
+}
+
 static AmmsRunStats collect_stats(AmmsMemSim *m, uint64_t total,
                                   uint64_t compute) {
     AmmsRunStats s;
@@ -19,31 +33,34 @@ static AmmsRunStats collect_stats(AmmsMemSim *m, uint64_t total,
     return s;
 }
 
+/* Advance the worker one op: apply pending memory events, then serve
+ * the op, advancing cur and compute. Returns the compute cycles the
+ * op added (0 for loads and tiles), so the scheduled engine can track
+ * the worker's compute runway. */
+static uint64_t step_op(AmmsMemSim *m, const AmmsOp *op, uint64_t *cur,
+                        uint64_t *compute)
+{
+    amms_memsim_apply(m, *cur);
+    if (op->kind == AMMS_OP_LOAD) {
+        *cur = amms_memsim_demand(m, op->addr, *cur);
+        amms_memsim_apply(m, *cur);
+    } else if (op->kind == AMMS_OP_COMPUTE) {
+        *cur += op->cycles;
+        *compute += op->cycles;
+        return op->cycles;
+    }
+    return 0;
+}
+
 AmmsRunStats amms_run_naive(const AmmsOp *ops, size_t n_ops) {
     AmmsMemSim m;
     if (amms_memsim_init(&m) != AMMS_OK) {
-        AmmsRunStats s;
-        s.total_cycles = 0;
-        s.compute_cycles = 0;
-        s.stall_cycles = 0;
-        s.utilization = 0.0;
-        s.l1_hits = s.l2_hits = s.dram_reqs = 0;
-        s.pref_issued = s.pref_useful = s.pref_wasted = 0;
-        return s;
+        return zero_stats();
     }
     uint64_t cur = 0;
     uint64_t compute = 0;
     for (size_t i = 0; i < n_ops; i++) {
-        const AmmsOp *op = &ops[i];
-        amms_memsim_apply(&m, cur);
-        if (op->kind == AMMS_OP_LOAD) {
-            cur = amms_memsim_demand(&m, op->addr, cur);
-            amms_memsim_apply(&m, cur);
-        } else if (op->kind == AMMS_OP_COMPUTE) {
-            cur += op->cycles;
-            compute += op->cycles;
-            amms_memsim_apply(&m, cur);
-        }
+        step_op(&m, &ops[i], &cur, &compute);
         /* TILE markers are scheduling hints only; the naive engine
          * ignores them. */
     }
@@ -127,14 +144,7 @@ AmmsRunStats amms_run_scheduled(const AmmsOp *ops, size_t n_ops,
                                 const AmmsTile *tiles, size_t n_tiles) {
     AmmsMemSim m;
     if (amms_memsim_init(&m) != AMMS_OK) {
-        AmmsRunStats s;
-        s.total_cycles = 0;
-        s.compute_cycles = 0;
-        s.stall_cycles = 0;
-        s.utilization = 0.0;
-        s.l1_hits = s.l2_hits = s.dram_reqs = 0;
-        s.pref_issued = s.pref_useful = s.pref_wasted = 0;
-        return s;
+        return zero_stats();
     }
     AmmsCursor cur_cursor;
     cur_cursor.mem = &m;
@@ -150,17 +160,7 @@ AmmsRunStats amms_run_scheduled(const AmmsOp *ops, size_t n_ops,
     uint64_t worker_compute = 0;
     for (size_t i = 0; i < n_ops; i++) {
         cursor_advance(&cur_cursor, i, worker_compute, cur);
-        const AmmsOp *op = &ops[i];
-        amms_memsim_apply(&m, cur);
-        if (op->kind == AMMS_OP_LOAD) {
-            cur = amms_memsim_demand(&m, op->addr, cur);
-            amms_memsim_apply(&m, cur);
-        } else if (op->kind == AMMS_OP_COMPUTE) {
-            cur += op->cycles;
-            compute += op->cycles;
-            worker_compute += op->cycles;
-            amms_memsim_apply(&m, cur);
-        }
+        worker_compute += step_op(&m, &ops[i], &cur, &compute);
         /* TILE markers need no worker action. */
     }
     AmmsRunStats s = collect_stats(&m, cur, compute);

@@ -59,10 +59,66 @@ static AmmsOp op_tile(int32_t tile) {
     return op;
 }
 
+/* Push an op; on allocation failure jump to the caller's `fail`
+ * label, which releases the lists built so far. Every builder
+ * defines its own `fail` label, so the cleanup matches what that
+ * builder allocated. */
+#define PUSH_OR_FAIL(list, op) do { \
+    if (!oplist_push((list), (op))) goto fail; \
+} while (0)
+
+/* Push an op to a single-list builder; on allocation failure release
+ * the list and the workload and return NULL from the caller. (The
+ * two-list builders use PUSH_OR_FAIL instead: their cleanup has to
+ * release both lists.) */
+#define PUSH_OR_RETURN(list, op) do { \
+    if (!oplist_push((list), (op))) { \
+        fail_free_list(w, (list)->ops); \
+        return NULL; \
+    } \
+} while (0)
+
 static int cmp_u64(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a;
     uint64_t y = *(const uint64_t *)b;
     return (x > y) - (x < y);
+}
+
+/* Publish a list built once as both the naive and the scheduled op
+ * list (same order; the scheduler's prefetch cursor does the work).
+ * Returns the workload on success, NULL on allocation failure, in
+ * which case the workload (and the list, now owned by it) is freed. */
+static AmmsWorkload *publish_same_order(AmmsWorkload *w, AmmsOp *ops,
+                                        size_t n)
+{
+    w->ops_naive = ops;
+    w->n_naive = n;
+    w->ops_sched = (AmmsOp *)malloc(n * sizeof(AmmsOp));
+    if (!w->ops_sched) {
+        amms_workload_free(w);
+        return NULL;
+    }
+    memcpy(w->ops_sched, ops, n * sizeof(AmmsOp));
+    w->n_sched = n;
+    return w;
+}
+
+/* Release a half-built list and its workload after a push failure. */
+static void fail_free_list(AmmsWorkload *w, AmmsOp *ops)
+{
+    free(ops);
+    amms_workload_free(w);
+}
+
+/* Publish two separately built lists: the naive order and the
+ * scheduled order. */
+static void publish_two_orders(AmmsWorkload *w, OpList *naive,
+                               OpList *sched)
+{
+    w->ops_naive = naive->ops;
+    w->n_naive = naive->n;
+    w->ops_sched = sched->ops;
+    w->n_sched = sched->n;
 }
 
 /* Collect the unique cache lines of the x-vector touched by one tile's
@@ -217,56 +273,33 @@ AmmsWorkload *amms_workload_spmv(size_t rows, size_t cols, size_t nnz_per_row,
     for (size_t r = 0; r < rows; r++) {
         size_t t = r / tile_rows;
         if (r % tile_rows == 0) {
-            if (!oplist_push(&sched, op_tile((int32_t)t))) {
-                goto fail;
-            }
+            PUSH_OR_FAIL(&sched, op_tile((int32_t)t));
         }
         for (size_t k = w->sp_row_ptr[r]; k < w->sp_row_ptr[r + 1]; k++) {
             int32_t col_op_naive = (int32_t)naive.n;
             int32_t col_op_sched = (int32_t)sched.n;
-            if (!oplist_push(&naive,
-                             op_load((uint64_t)(uintptr_t)&w->sp_col[k], -1))) {
-                goto fail;
-            }
-            if (!oplist_push(&sched,
-                             op_load((uint64_t)(uintptr_t)&w->sp_col[k], -1))) {
-                goto fail;
-            }
-            if (!oplist_push(&naive,
-                             op_load((uint64_t)(uintptr_t)&w->sp_val[k], -1))) {
-                goto fail;
-            }
-            if (!oplist_push(&sched,
-                             op_load((uint64_t)(uintptr_t)&w->sp_val[k], -1))) {
-                goto fail;
-            }
+            PUSH_OR_FAIL(&naive,
+                         op_load((uint64_t)(uintptr_t)&w->sp_col[k], -1));
+            PUSH_OR_FAIL(&sched,
+                         op_load((uint64_t)(uintptr_t)&w->sp_col[k], -1));
+            PUSH_OR_FAIL(&naive,
+                         op_load((uint64_t)(uintptr_t)&w->sp_val[k], -1));
+            PUSH_OR_FAIL(&sched,
+                         op_load((uint64_t)(uintptr_t)&w->sp_val[k], -1));
             /* The x load depends on the column index load of the same
              * entry: the scheduler may not issue it until the index
              * value is known. */
-            if (!oplist_push(
-                    &naive,
-                    op_load((uint64_t)(uintptr_t)&w->sp_x[w->sp_col[k]],
-                            col_op_naive))) {
-                goto fail;
-            }
-            if (!oplist_push(
-                    &sched,
-                    op_load((uint64_t)(uintptr_t)&w->sp_x[w->sp_col[k]],
-                            col_op_sched))) {
-                goto fail;
-            }
-            if (!oplist_push(&naive, op_compute(2))) {
-                goto fail;
-            }
-            if (!oplist_push(&sched, op_compute(2))) {
-                goto fail;
-            }
+            PUSH_OR_FAIL(&naive,
+                         op_load((uint64_t)(uintptr_t)&w->sp_x[w->sp_col[k]],
+                                 col_op_naive));
+            PUSH_OR_FAIL(&sched,
+                         op_load((uint64_t)(uintptr_t)&w->sp_x[w->sp_col[k]],
+                                 col_op_sched));
+            PUSH_OR_FAIL(&naive, op_compute(2));
+            PUSH_OR_FAIL(&sched, op_compute(2));
         }
     }
-    w->ops_naive = naive.ops;
-    w->n_naive = naive.n;
-    w->ops_sched = sched.ops;
-    w->n_sched = sched.n;
+    publish_two_orders(w, &naive, &sched);
     return w;
 
 fail:
@@ -305,39 +338,18 @@ AmmsWorkload *amms_workload_gather(size_t n, size_t xn, uint64_t seed) {
     OpList list = {0};
     for (size_t i = 0; i < n; i++) {
         int32_t idx_op = (int32_t)list.n;
-        if (!oplist_push(&list,
-                         op_load((uint64_t)(uintptr_t)&w->g_idx[i], -1))) {
-            free(list.ops);
-            amms_workload_free(w);
-            return NULL;
-        }
+        PUSH_OR_RETURN(&list,
+                       op_load((uint64_t)(uintptr_t)&w->g_idx[i], -1));
         /* The x load depends on the index load: the address is not
          * known until the index value arrives. */
-        if (!oplist_push(
-                &list,
-                op_load((uint64_t)(uintptr_t)&w->g_x[w->g_idx[i]], idx_op))) {
-            free(list.ops);
-            amms_workload_free(w);
-            return NULL;
-        }
-        if (!oplist_push(&list, op_compute(2))) {
-            free(list.ops);
-            amms_workload_free(w);
-            return NULL;
-        }
+        PUSH_OR_RETURN(&list,
+                       op_load((uint64_t)(uintptr_t)&w->g_x[w->g_idx[i]],
+                               idx_op));
+        PUSH_OR_RETURN(&list, op_compute(2));
     }
     /* The scheduled list is the same order; the scheduler's prefetch
      * cursor does the work. */
-    w->ops_naive = list.ops;
-    w->n_naive = list.n;
-    w->ops_sched = (AmmsOp *)malloc(list.n * sizeof(AmmsOp));
-    if (!w->ops_sched) {
-        amms_workload_free(w);
-        return NULL;
-    }
-    memcpy(w->ops_sched, list.ops, list.n * sizeof(AmmsOp));
-    w->n_sched = list.n;
-    return w;
+    return publish_same_order(w, list.ops, list.n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -392,35 +404,26 @@ AmmsWorkload *amms_workload_chains(size_t nchains, size_t nnodes,
     /* Naive: one chain at a time, in traversal order. Each load
      * depends on the previous node's pointer load. */
     OpList naive = {0};
+    OpList sched = {0};
+    int32_t *prev_op = NULL;
     for (size_t c = 0; c < nchains; c++) {
-        int32_t prev_op = -1;
+        int32_t prev = -1;
         for (size_t s = 0; s < nnodes; s++) {
             size_t gi = c * nnodes + (size_t)w->ch_order[c][s];
             int32_t this_op = (int32_t)naive.n;
-            if (!oplist_push(
-                    &naive,
-                    op_load((uint64_t)(uintptr_t)&w->ch_nodes[gi], prev_op))) {
-                free(naive.ops);
-                amms_workload_free(w);
-                return NULL;
-            }
-            if (!oplist_push(&naive, op_compute(8))) {
-                free(naive.ops);
-                amms_workload_free(w);
-                return NULL;
-            }
-            prev_op = this_op;
+            PUSH_OR_FAIL(&naive,
+                         op_load((uint64_t)(uintptr_t)&w->ch_nodes[gi],
+                                 prev));
+            PUSH_OR_FAIL(&naive, op_compute(8));
+            prev = this_op;
         }
     }
     /* Scheduled: round-robin across the chains, so K independent loads
      * are in flight at once. A node's load still depends on the
      * previous node of the SAME chain, which the scheduler respects. */
-    OpList sched = {0};
-    int32_t *prev_op = (int32_t *)malloc(nchains * sizeof(int32_t));
+    prev_op = (int32_t *)malloc(nchains * sizeof(int32_t));
     if (!prev_op) {
-        free(naive.ops);
-        amms_workload_free(w);
-        return NULL;
+        goto fail;
     }
     for (size_t c = 0; c < nchains; c++) {
         prev_op[c] = -1;
@@ -429,32 +432,23 @@ AmmsWorkload *amms_workload_chains(size_t nchains, size_t nnodes,
         for (size_t c = 0; c < nchains; c++) {
             size_t gi = c * nnodes + (size_t)w->ch_order[c][s];
             int32_t this_op = (int32_t)sched.n;
-            if (!oplist_push(
-                    &sched,
-                    op_load((uint64_t)(uintptr_t)&w->ch_nodes[gi],
-                            prev_op[c]))) {
-                free(prev_op);
-                free(naive.ops);
-                free(sched.ops);
-                amms_workload_free(w);
-                return NULL;
-            }
-            if (!oplist_push(&sched, op_compute(8))) {
-                free(prev_op);
-                free(naive.ops);
-                free(sched.ops);
-                amms_workload_free(w);
-                return NULL;
-            }
+            PUSH_OR_FAIL(&sched,
+                         op_load((uint64_t)(uintptr_t)&w->ch_nodes[gi],
+                                 prev_op[c]));
+            PUSH_OR_FAIL(&sched, op_compute(8));
             prev_op[c] = this_op;
         }
     }
     free(prev_op);
-    w->ops_naive = naive.ops;
-    w->n_naive = naive.n;
-    w->ops_sched = sched.ops;
-    w->n_sched = sched.n;
+    publish_two_orders(w, &naive, &sched);
     return w;
+
+fail:
+    free(prev_op);
+    free(naive.ops);
+    free(sched.ops);
+    amms_workload_free(w);
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -487,39 +481,16 @@ AmmsWorkload *amms_workload_dense(size_t dim, size_t iters, uint64_t seed) {
     for (size_t it = 0; it < iters; it++) {
         for (size_t r = 0; r < dim; r++) {
             for (size_t c = 0; c < dim; c++) {
-                if (!oplist_push(
-                        &list,
-                        op_load((uint64_t)(uintptr_t)&w->d_a[r * dim + c],
-                                -1))) {
-                    free(list.ops);
-                    amms_workload_free(w);
-                    return NULL;
-                }
-                if (!oplist_push(
-                        &list,
-                        op_load((uint64_t)(uintptr_t)&w->d_x[c], -1))) {
-                    free(list.ops);
-                    amms_workload_free(w);
-                    return NULL;
-                }
-                if (!oplist_push(&list, op_compute(2))) {
-                    free(list.ops);
-                    amms_workload_free(w);
-                    return NULL;
-                }
+                PUSH_OR_RETURN(&list,
+                               op_load((uint64_t)(uintptr_t)&w->d_a[r * dim + c],
+                                       -1));
+                PUSH_OR_RETURN(&list,
+                               op_load((uint64_t)(uintptr_t)&w->d_x[c], -1));
+                PUSH_OR_RETURN(&list, op_compute(2));
             }
         }
     }
-    w->ops_naive = list.ops;
-    w->n_naive = list.n;
-    w->ops_sched = (AmmsOp *)malloc(list.n * sizeof(AmmsOp));
-    if (!w->ops_sched) {
-        amms_workload_free(w);
-        return NULL;
-    }
-    memcpy(w->ops_sched, list.ops, list.n * sizeof(AmmsOp));
-    w->n_sched = list.n;
-    return w;
+    return publish_same_order(w, list.ops, list.n);
 }
 
 /* ------------------------------------------------------------------ */
